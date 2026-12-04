@@ -1,0 +1,31 @@
+# mise.toml: development tools and tasks. The installer itself never needs mise.
+# Run "mise install" once, then "mise run check".
+
+[tools]
+shellcheck = "0.10.0"
+shfmt = "3.12.0"
+bats = "1.13.0"
+
+[tasks.lint]
+description = "shellcheck and shfmt -d over all bash files"
+run = "scripts/lint.sh"
+
+[tasks.fmt]
+description = "format all bash files with shfmt"
+run = "scripts/fmt.sh"
+
+[tasks.test]
+description = "offline tests against a generated fake release"
+run = "scripts/test.sh"
+
+[tasks.check]
+description = "lint, then test"
+run = "scripts/check.sh"
+
+[tasks.upstream]
+description = "quick upstream check: checksum line, XZ header, version (network)"
+run = "scripts/upstream.sh"
+
+[tasks.live]
+description = "real install into a temporary HOME (network, about 65 MB)"
+run = "scripts/live.sh"
