@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+# bin/tool-xdg-install: entry point. Dispatches install, list, switch and help.
+# Sources lib/ and one tools/<name>/main.sh; nothing else is executed.
+set -euo pipefail
+
+# Resolve the repository root through symlinks, so the script can be linked.
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+ROOT="$(dirname "$(dirname "$SELF")")"
+
+for lib in xdg log download link; do
+	# shellcheck source=/dev/null
+	. "$ROOT/lib/$lib.sh"
+done
+
+usage() {
+	cat <<USAGE
+Usage: $TOOL_XDG_INSTALL_NAME <command> [arguments]
+
+Commands:
+  install <tool>          download, verify, place and link the latest build
+  list <tool>             show installed versions; * marks the current one
+  switch <tool> <ver>     make an installed version current
+  help                    show this text
+
+Tools: $(available_tools)
+
+Paths (XDG_DATA_HOME, XDG_STATE_HOME, XDG_CACHE_HOME are honored):
+  versions   $(data_dir)/<tool>/<version>
+  log        $(log_file)
+  cache      $(cache_dir)
+  links      $(bin_dir)  (override with TOOL_XDG_INSTALL_BIN_DIR)
+USAGE
+}
+
+# --- tools -------------------------------------------------------------------
+
+available_tools() {
+	local dir names=""
+	for dir in "$ROOT"/tools/*/; do
+		[ -f "${dir}main.sh" ] && names="$names $(basename "$dir")"
+	done
+	printf '%s\n' "${names# }"
+}
+
+# load_tool <tool>: source tools/<tool>/main.sh after validating the name.
+load_tool() {
+	local tool="${1:-}"
+	[ -n "$tool" ] || die "missing tool name (try: help)"
+	case "$tool" in
+	*[!a-z0-9-]*) die "invalid tool name: $tool" ;;
+	esac
+	[ -f "$ROOT/tools/$tool/main.sh" ] ||
+		die "unknown tool: $tool (available: $(available_tools))"
+	# shellcheck source=/dev/null
+	. "$ROOT/tools/$tool/main.sh"
+}
+
+# check_platform <tool>: stop before any download on an unsupported system.
+check_platform() {
+	local want have
+	want="$(tool_platform)"
+	have="$(uname -s) $(uname -m)"
+	[ "$have" = "$want" ] || die "$1 supports $want only, not $have"
+}
+
+# check_version_name <version>: a version is one plain directory name.
+check_version_name() {
+	case "$1" in
+	"" | */* | .* | current) die "invalid version: $1" ;;
+	esac
+}
+
+# --- lock and cleanup --------------------------------------------------------
+
+LOCK_HELD=""
+LOCK_TOOL=""
+
+# take_lock <tool>: one install or switch at a time. The lock is a directory,
+# created atomically and removed on exit, together with leftovers of
+# interrupted downloads and extractions.
+take_lock() {
+	local lock
+	lock="$(lock_dir)"
+	mkdir -p "$(dirname "$lock")"
+	mkdir "$lock" 2>/dev/null ||
+		die "another $TOOL_XDG_INSTALL_NAME is running (remove $lock if not)"
+	LOCK_HELD="$lock"
+	LOCK_TOOL="$1"
+}
+
+cleanup() {
+	[ -n "$LOCK_HELD" ] || return 0
+	rm -rf "$(tool_dir "$LOCK_TOOL")"/.extract.*
+	rm -f "$(cache_dir)/$LOCK_TOOL"/*.part
+	rmdir "$LOCK_HELD" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+# --- links -------------------------------------------------------------------
+
+# current_target <tool> <command>: links go through current, so a switch
+# needs no relinking.
+current_target() { printf '%s/%s/current/bin/%s\n' "$(data_dir)" "$1" "$2"; }
+
+# check_links <tool>: refuse early when a command name is taken by something else.
+check_links() {
+	local tool="$1" cmd _kind
+	while read -r cmd _kind; do
+		link_check "$(current_target "$tool" "$cmd")" "$(bin_dir)/$cmd"
+	done < <(tool_exported_commands)
+}
+
+# activate <tool> <version>: check the version, point current at it, link.
+# Everything that can fail is checked before current changes.
+activate() {
+	local tool="$1" version="$2" dir cmd kind
+	dir="$(tool_dir "$tool")/$version"
+	while read -r cmd kind; do
+		[ "$kind" != required ] || [ -x "$dir/bin/$cmd" ] ||
+			die "$tool $version has no bin/$cmd"
+	done < <(tool_exported_commands)
+	check_links "$tool"
+	link_replace "$version" "$(tool_dir "$tool")/current"
+	while read -r cmd kind; do
+		[ ! -x "$dir/bin/$cmd" ] ||
+			link_ensure "$(current_target "$tool" "$cmd")" "$(bin_dir)/$cmd"
+	done < <(tool_exported_commands)
+	log_info "$tool $version is current"
+}
+
+# --- commands ----------------------------------------------------------------
+
+cmd_install() {
+	local tool="${1:-}" asset url cache sums expected actual version dest
+	load_tool "$tool"
+	check_platform "$tool"
+	take_lock "$tool"
+	check_links "$tool"
+	asset="$(tool_asset_name)"
+	cache="$(cache_dir)/$tool"
+	sums="$cache/checksums.sha256"
+	download_file "$(tool_checksum_url)" "$sums"
+	expected="$(checksum_lookup "$sums" "$asset")"
+	version="$(tool_version "$expected")"
+	check_version_name "$version"
+	dest="$(tool_dir "$tool")/$version"
+	if [ -d "$dest" ]; then
+		log_info "$tool $version is already installed"
+	else
+		url="$(tool_asset_url)"
+		if [ -f "$cache/$asset" ] && verify_sha256 "$cache/$asset" "$expected"; then
+			log_info "using cached $asset"
+		else
+			log_info "downloading $url"
+			download_file "$url" "$cache/$asset"
+			actual="$(sha256_of "$cache/$asset")"
+			if [ "$actual" != "$expected" ]; then
+				rm -f "$cache/$asset"
+				die "sha256 mismatch for $asset: expected $expected, got $actual" \
+					"(a new build may have replaced it; run install again)"
+			fi
+		fi
+		log_info "sha256 verified: $expected"
+		extract_tar_xz "$cache/$asset" "$dest"
+		log_record install "$tool" "$version" "sha256=$expected" "url=$url"
+	fi
+	activate "$tool" "$version"
+}
+
+cmd_list() {
+	local tool="${1:-}" dir current="" entry name found=0
+	load_tool "$tool"
+	dir="$(tool_dir "$tool")"
+	[ -L "$dir/current" ] && current="$(readlink "$dir/current")"
+	if [ -d "$dir" ]; then
+		for entry in "$dir"/*/; do
+			[ -d "$entry" ] || continue
+			name="$(basename "$entry")"
+			[ "$name" != current ] || continue
+			found=1
+			if [ "$name" = "$current" ]; then
+				printf '* %s\n' "$name"
+			else
+				printf '  %s\n' "$name"
+			fi
+		done
+	fi
+	[ "$found" -eq 1 ] || printf 'no versions installed\n'
+}
+
+cmd_switch() {
+	local tool="${1:-}" version="${2:-}"
+	load_tool "$tool"
+	[ -n "$version" ] || die "usage: $TOOL_XDG_INSTALL_NAME switch <tool> <version>"
+	check_version_name "$version"
+	[ -d "$(tool_dir "$tool")/$version" ] ||
+		die "$tool $version is not installed (try: list $tool)"
+	take_lock "$tool"
+	activate "$tool" "$version"
+	log_record switch "$tool" "$version"
+}
+
+main() {
+	local command="${1:-help}"
+	[ "$#" -eq 0 ] || shift
+	case "$command" in
+	install) cmd_install "$@" ;;
+	list) cmd_list "$@" ;;
+	switch) cmd_switch "$@" ;;
+	help | -h | --help) usage ;;
+	*) die "unknown command: $command (try: help)" ;;
+	esac
+}
+
+main "$@"
